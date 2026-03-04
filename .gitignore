@@ -1,0 +1,140 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!**/src/main/**/build/
+!**/src/test/**/build/
+gradle-app.setting
+.gradletasknamecache
+
+# Java
+*.class
+*.jar
+*.war
+*.ear
+*.zip
+*.tar.gz
+*.rar
+hs_err_pid*
+replay_pid*
+
+# Spring Boot
+spring-boot-devtools.properties
+
+# Logs
+logs/
+*.log
+log/
+
+# OS-specific
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+
+# IDE - IntelliJ IDEA
+.idea/
+*.iml
+*.iws
+*.ipr
+out/
+.idea_modules/
+
+# IDE - Eclipse
+.classpath
+.project
+.settings/
+bin/
+tmp/
+*.tmp
+*.bak
+*.swp
+*~.nib
+local.properties
+.loadpath
+.recommenders
+
+# IDE - VS Code
+.vscode/
+*.code-workspace
+.history/
+
+# IDE - NetBeans
+nbproject/private/
+nbbuild/
+dist/
+nbdist/
+.nb-gradle/
+
+# Maven (if you switch to Maven later)
+target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
+
+# Test reports
+test-output/
+test-results/
+
+# Sensitive files
+*.env
+.env.local
+.env.*.local
+application-local.properties
+application-secret.properties
+secrets.properties
+credentials.json
+*.pem
+*.key
+*.cert
+*.p12
+*.jks
+
+# Docker volumes (if you use bind mounts)
+data/
+volumes/
+
+# Hazelcast persistence (if enabled)
+hazelcast-data/
+*.hdb
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+tmp/
+
+# Package Files
+*.dmg
+
+# JVM crash logs
+hs_err_pid*.log
+
+# Coverage reports
+coverage/
+*.lcov
+.nyc_output/
+
+# Build tool output
+*.class.bak
+*.ctxt
+.mtj.tmp/
+
+# Mobile Tools for Java (J2ME)
+.mtj.tmp/
+
+# Package management
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*

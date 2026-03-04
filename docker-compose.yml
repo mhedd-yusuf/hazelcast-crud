@@ -1,0 +1,32 @@
+version: '3.8'
+
+services:
+
+  # ---- Hazelcast node -------------------------------------------------------
+  hazelcast:
+    image: hazelcast/hazelcast:5.3.6
+    container_name: hazelcast
+    ports:
+      - "5701:5701"        # Hazelcast client port (Spring Boot connects here)
+    environment:
+      - HZ_CLUSTERNAME=dev # must match hazelcast.cluster.name in application.yaml
+    networks:
+      - hz-net
+
+  # ---- Hazelcast Management Center (web UI to inspect data) ----------------
+  management-center:
+    image: hazelcast/management-center:5.3.3
+    container_name: hazelcast-mc
+    ports:
+      - "8080:8080"        # Open http://localhost:8080 in your browser
+    environment:
+      - MC_DEFAULT_CLUSTER=dev
+      - MC_DEFAULT_CLUSTER_MEMBERS=hazelcast:5701
+    depends_on:
+      - hazelcast
+    networks:
+      - hz-net
+
+networks:
+  hz-net:
+    driver: bridge

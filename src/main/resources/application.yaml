@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: hazelcast-crud
+server:
+  port: 8081
+
+hazelcast:
+  client:
+    address: localhost:5701
+  cluster:
+    name: dev
