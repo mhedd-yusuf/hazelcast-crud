@@ -120,6 +120,838 @@ Machine A                Machine B                Machine C
 
 **Production best practice:** 1 member per machine, spread across multiple physical hosts or availability zones.
 
+#### The Member-Cluster Relationship: A Technical Deep Dive
+
+**Critical concept: A cluster is NOT a separate process you start.**
+
+A **cluster** is a **logical grouping** that emerges automatically when multiple members discover each other.
+
+```
+❌ WRONG MENTAL MODEL:
+   1. Start a "cluster process"
+   2. Tell it to create 3 members
+   3. Members join the cluster
+
+✅ CORRECT MENTAL MODEL:
+   1. Start Member 1 (it forms a 1-member cluster)
+   2. Start Member 2 (it discovers Member 1, joins the cluster)
+   3. Start Member 3 (it discovers Members 1 & 2, joins the cluster)
+   → Now you have a 3-member cluster
+```
+
+**Think of it like a group chat:**
+- You don't "create a group" first
+- You start a conversation (1 person)
+- Others join (2 people, 3 people, etc.)
+- The "group" exists because everyone is talking to each other
+
+**Step-by-Step: How to Form a Cluster**
+
+**Method 1: Docker (easiest way to see it in action)**
+
+```bash
+# Terminal 1: Start first member
+docker run -e HZ_CLUSTERNAME=dev hazelcast/hazelcast:5.3.6
+
+# Output:
+# Members {size:1, ver:1} [
+#     Member [172.17.0.2]:5701 - this
+# ]
+```
+
+At this point:
+- ✅ Cluster "dev" exists (1 member)
+- ✅ Member owns all 271 partitions
+- ✅ Cluster is functional (can store data)
+
+```bash
+# Terminal 2: Start second member (same cluster name!)
+docker run -e HZ_CLUSTERNAME=dev hazelcast/hazelcast:5.3.6
+
+# Output on BOTH terminals:
+# Members {size:2, ver:2} [
+#     Member [172.17.0.2]:5701
+#     Member [172.17.0.3]:5701 - this
+# ]
+```
+
+**What just happened?**
+1. Member 2 started
+2. Member 2 broadcasted: "Anyone in cluster 'dev'?"
+3. Member 1 responded: "I'm here!"
+4. Member 2 joined the cluster
+5. Both members exchanged partition ownership info
+6. Partitions automatically rebalanced (Member 1 migrated ~135 partitions to Member 2)
+
+```bash
+# Terminal 3: Start third member
+docker run -e HZ_CLUSTERNAME=dev hazelcast/hazelcast:5.3.6
+
+# Output on ALL THREE terminals:
+# Members {size:3, ver:3} [
+#     Member [172.17.0.2]:5701
+#     Member [172.17.0.3]:5701
+#     Member [172.17.0.4]:5701 - this
+# ]
+```
+
+Now you have a **3-member cluster** named "dev".
+
+**Method 2: Java Application (Embedded Mode)**
+
+```java
+// Application 1 (e.g., server1.jar on Machine A)
+public class Server1 {
+    public static void main(String[] args) {
+        Config config = new Config();
+        config.setClusterName("production");  // ← Cluster identifier
+
+        HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
+        // Member 1 starts, forms a 1-member cluster named "production"
+
+        System.out.println("Member started: " + member.getCluster().getLocalMember());
+        System.out.println("Cluster size: " + member.getCluster().getMembers().size());
+    }
+}
+```
+
+```java
+// Application 2 (e.g., server2.jar on Machine B)
+public class Server2 {
+    public static void main(String[] args) {
+        Config config = new Config();
+        config.setClusterName("production");  // ← SAME cluster name
+
+        HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
+        // Member 2 discovers Member 1, joins "production" cluster
+
+        System.out.println("Cluster size: " + member.getCluster().getMembers().size());
+        // Output: Cluster size: 2
+    }
+}
+```
+
+**What binds members together:**
+
+| Factor | Details |
+|---|---|
+| **Cluster Name** | Must be identical (case-sensitive) |
+| **Network Reachability** | Members must be able to reach each other via TCP/IP |
+| **Discovery Mechanism** | Multicast, TCP/IP list, Kubernetes, AWS, etc. |
+| **Hazelcast Version** | Compatible versions (5.x members can cluster together) |
+
+**How Members Communicate with Each Other**
+
+**1. Discovery Phase (Finding each other)**
+
+```
+Member 2 starts up:
+
+Step 1: Broadcast discovery message
+   Member 2 → Network: "Who's in cluster 'dev'?"
+
+Step 2: Existing members respond
+   Member 1 → Member 2: "I'm here! [172.17.0.2]:5701"
+
+Step 3: Member 2 connects
+   Member 2 → Member 1: TCP connection on port 5701
+
+Step 4: Handshake & metadata exchange
+   - Member 2 sends: cluster name, version, capabilities
+   - Member 1 validates and accepts
+   - Both exchange partition table, member list
+```
+
+**Discovery mechanisms:**
+
+**Multicast (default for development):**
+```yaml
+hazelcast:
+  network:
+    join:
+      multicast:
+        enabled: true
+        multicast-group: 224.2.2.3
+        multicast-port: 54327
+```
+- Members broadcast UDP packets on LAN
+- Works on same machine / same network
+- NOT recommended for production (firewall issues, unreliable)
+
+**TCP/IP (manual member list):**
+```yaml
+hazelcast:
+  network:
+    join:
+      multicast:
+        enabled: false
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 10.0.1.10:5701
+          - 10.0.1.11:5701
+          - 10.0.1.12:5701
+```
+- Members connect to specific IP addresses
+- Reliable, works across networks
+- Recommended for production
+
+**2. Ongoing Communication (After cluster formed)**
+
+```
+Member-to-Member Protocol (continuous):
+
+1. Heartbeats (every 5 seconds)
+   Member 1 → Member 2: "I'm alive"
+   Member 2 → Member 1: "I'm alive"
+   Member 3 → Member 1, 2: "I'm alive"
+
+   → If no heartbeat for 60 seconds: member marked as dead
+
+2. Partition operations
+   Client → Member 1: "Put key 'order-123' = {...}"
+   Member 1 checks: Partition 87 owned by Member 2
+   Member 1 → Member 2: Forward operation
+   Member 2: Stores data, replicates to backup (Member 3)
+   Member 2 → Member 1: "Done"
+   Member 1 → Client: "Success"
+
+3. Cluster state sync
+   - Partition table updates (migrations)
+   - Member join/leave events
+   - Lock ownership
+   - CP Subsystem state (Raft protocol)
+
+4. Data migration (when topology changes)
+   Member 4 joins:
+   Member 1 → Member 4: Send partitions 60-90 (data transfer)
+   Member 2 → Member 4: Send partitions 150-180
+   (Continuous until rebalancing complete)
+```
+
+**Communication ports:**
+
+```
+Member 1 [10.0.1.10]
+├─ Port 5701: Main communication port
+│  ├─ Accepts connections from other members
+│  ├─ Accepts connections from clients
+│  └─ Handles all data operations
+│
+├─ Port 5702, 5703, ... (if multiple members on same machine)
+│  └─ Automatically increments if 5701 is taken
+│
+└─ Multicast UDP 54327 (if multicast enabled)
+   └─ Discovery broadcasts
+```
+
+**3. Full Member Communication Topology**
+
+```
+3-Member Cluster (Fully Connected Mesh):
+
+     Member 1 [10.0.1.10:5701]
+         ↕ TCP ↕
+    ┌────┴────┐
+    ↕         ↕
+Member 2      Member 3
+[10.0.1.11]   [10.0.1.12]
+    ↕────TCP───↕
+
+Every member connects to every other member.
+With N members: N × (N-1) ÷ 2 connections
+- 3 members: 3 connections
+- 10 members: 45 connections
+- 100 members: 4,950 connections
+```
+
+**How Your Application Communicates with the Cluster**
+
+**Mode 1: Client Mode (Recommended - what this project uses)**
+
+```java
+// Your Spring Boot application
+ClientConfig clientConfig = new ClientConfig();
+clientConfig.setClusterName("dev");
+clientConfig.getNetworkConfig().addAddress("localhost:5701");  // Seed address
+
+HazelcastInstance client = HazelcastClient.newHazelcastClient(clientConfig);
+```
+
+**What happens under the hood:**
+
+```
+Step 1: Client connects to seed address
+   Client → Member 1 [localhost:5701]: "I want to join cluster 'dev'"
+
+Step 2: Member 1 sends full cluster member list
+   Member 1 → Client: "Here's the cluster:
+       - Member 1: 10.0.1.10:5701
+       - Member 2: 10.0.1.11:5701
+       - Member 3: 10.0.1.12:5701"
+
+Step 3: Client connects to ALL members
+   Client → Member 1: TCP connection (established)
+   Client → Member 2: TCP connection
+   Client → Member 3: TCP connection
+
+   ┌─────────────────────────────────────┐
+   │        Your Application             │
+   │        (Hazelcast Client)           │
+   └──────┬──────────┬──────────┬────────┘
+          │          │          │
+      TCP │      TCP │      TCP │
+          ↓          ↓          ↓
+   ┌──────────┬──────────┬──────────┐
+   │ Member 1 │ Member 2 │ Member 3 │
+   └──────────┴──────────┴──────────┘
+
+Step 4: Client operations use "smart routing"
+   Client executes: map.put("order-123", data)
+
+   Client calculates: hash("order-123") % 271 = Partition 87
+   Client checks partition table: Partition 87 owned by Member 2
+   Client → Member 2 DIRECTLY: Put operation
+   Member 2 → Client: "Success"
+
+   ✅ No extra hops! Client sends directly to owning member.
+```
+
+**Client benefits:**
+- ✅ Smart routing (direct to owning member)
+- ✅ Automatic failover (if Member 2 dies, client reconnects to others)
+- ✅ No data ownership (lightweight, low memory)
+- ✅ Application restart doesn't affect cluster
+
+**Mode 2: Embedded Mode**
+
+```java
+// Member runs INSIDE your application
+Config config = new Config();
+config.setClusterName("dev");
+
+HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
+// Your app IS a member now
+```
+
+```
+Your Application = Member 1
+   ├─ Business logic (REST controllers, services)
+   ├─ Hazelcast member (owns partitions, stores data)
+   └─ Communicates with other members directly
+
+Pros:
+✅ Zero network hops for local data
+✅ Simplest setup (no separate cluster to manage)
+
+Cons:
+❌ App restart = member restart = data migration
+❌ More memory usage (stores data + app code)
+❌ Coupling (app and cluster lifecycle tied together)
+```
+
+**Complete Example: Full Stack Communication Flow**
+
+```
+Scenario: 3-member cluster + 1 client application
+
+┌─────────────────────────────────────────────────────────────┐
+│                    Your Spring Boot App                     │
+│                   (HazelcastClient)                         │
+└────┬──────────────┬──────────────┬─────────────────────────┘
+     │              │              │
+     │ Connected to all members    │
+     │              │              │
+     ↓              ↓              ↓
+┌─────────┐   ┌─────────┐   ┌─────────┐
+│Member 1 │←─→│Member 2 │←─→│Member 3 │
+│P0-P90   │   │P91-P180 │   │P181-P270│
+│Docker   │   │Docker   │   │Docker   │
+└─────────┘   └─────────┘   └─────────┘
+     ↕              ↕              ↕
+   Fully connected mesh (members gossip)
+
+Operation: map.put("user-42", userData)
+
+1. Client: hash("user-42") % 271 = 137 → Partition 137
+2. Client: Partition 137 owned by Member 2
+3. Client → Member 2: "Put user-42 = {...}"
+4. Member 2:
+   - Stores in partition 137
+   - Replicates to backup (Member 3 stores backup)
+5. Member 2 → Client: "Success"
+6. Client returns to your application
+
+Operation: map.get("user-42")
+
+1. Client: hash("user-42") % 271 = 137 → Partition 137
+2. Client: Partition 137 owned by Member 2
+3. Client → Member 2: "Get user-42"
+4. Member 2: Retrieves from partition 137
+5. Member 2 → Client: {userData}
+6. Client returns to your application
+```
+
+**Summary: Key Takeaways**
+
+| Question | Answer |
+|---|---|
+| **Is cluster a separate process?** | ❌ No - it's a logical grouping of members |
+| **How to start a cluster?** | Start individual members with same cluster name |
+| **Do members auto-discover?** | ✅ Yes - via multicast, TCP/IP list, or cloud APIs |
+| **How do members communicate?** | TCP/IP connections, heartbeats every 5s, partition sync |
+| **How does my app connect?** | Client mode: connects to all members (smart routing) |
+| **What if a member dies?** | Backups promoted, clients reconnect, partitions rebalance |
+| **Can I add members dynamically?** | ✅ Yes - just start new member with same cluster name |
+
+#### Production Scenarios: Separate Machines, Networks, and Data Centers
+
+Now let's explore how Hazelcast works in real production environments where members are not on the same machine.
+
+**Scenario 1: Members on Separate Machines (Same Network)**
+
+```
+Office Network: 192.168.1.0/24
+
+┌─────────────────────────────────────────────────────┐
+│                  Office LAN / VPC                   │
+├─────────────────────────────────────────────────────┤
+│                                                     │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
+│  │ Server 1     │  │ Server 2     │  │ Server 3     │
+│  │ 192.168.1.10 │  │ 192.168.1.11 │  │ 192.168.1.12 │
+│  │ Member 1     │  │ Member 2     │  │ Member 3     │
+│  │ Port: 5701   │  │ Port: 5701   │  │ Port: 5701   │
+│  └──────────────┘  └──────────────┘  └──────────────┘
+│         ↕                 ↕                 ↕         │
+│         └─────────────────┴─────────────────┘         │
+│              All can reach each other                 │
+└─────────────────────────────────────────────────────┘
+```
+
+**Configuration: TCP/IP Discovery (Recommended)**
+
+```yaml
+# hazelcast.yaml (same on all members)
+hazelcast:
+  cluster-name: production
+  network:
+    port:
+      auto-increment: true
+      port: 5701
+    join:
+      multicast:
+        enabled: false  # Disable multicast
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 192.168.1.10  # Member 1
+          - 192.168.1.11  # Member 2
+          - 192.168.1.12  # Member 3
+```
+
+**How it works:**
+1. Each member tries to connect to ALL IPs in the member-list
+2. If Member 1 is already running, Member 2 connects to it
+3. Member 2 receives the current member list from Member 1
+4. All members form a mesh network
+
+**Startup sequence:**
+
+```bash
+# Server 1 (192.168.1.10)
+java -jar hazelcast.jar
+# Output: Members {size:1} [Member [192.168.1.10]:5701 - this]
+
+# Server 2 (192.168.1.11) - starts 30 seconds later
+java -jar hazelcast.jar
+# Tries to connect to 192.168.1.10 → SUCCESS
+# Joins cluster
+# Output on BOTH servers:
+# Members {size:2} [
+#   Member [192.168.1.10]:5701
+#   Member [192.168.1.11]:5701 - this
+# ]
+
+# Server 3 (192.168.1.12) - starts 1 minute later
+java -jar hazelcast.jar
+# Tries to connect to 192.168.1.10 → SUCCESS (gets member list)
+# Connects to all existing members
+# Output on ALL THREE servers:
+# Members {size:3} [
+#   Member [192.168.1.10]:5701
+#   Member [192.168.1.11]:5701
+#   Member [192.168.1.12]:5701 - this
+# ]
+```
+
+**Network requirements:**
+- ✅ All servers can reach each other on port 5701 (TCP)
+- ✅ Firewall rules allow incoming/outgoing on 5701
+- ✅ Low latency preferred (< 10ms ideal, < 50ms acceptable)
+
+**Scenario 2: Members Across Different Networks (VPN/VPC Peering)**
+
+```
+Company Infrastructure (Multi-Region)
+
+┌─────────────────────────────────────────────────────┐
+│           AWS VPC (us-east-1)                       │
+│           10.0.0.0/16                               │
+│                                                     │
+│  ┌──────────────┐  ┌──────────────┐                │
+│  │ EC2 Instance │  │ EC2 Instance │                │
+│  │ 10.0.1.10    │  │ 10.0.1.11    │                │
+│  │ Member 1     │  │ Member 2     │                │
+│  └──────────────┘  └──────────────┘                │
+└──────────────┬──────────────────────────────────────┘
+               │
+               │ VPC Peering / VPN Tunnel
+               │
+┌──────────────▼──────────────────────────────────────┐
+│           AWS VPC (eu-west-1)                       │
+│           10.1.0.0/16                               │
+│                                                     │
+│  ┌──────────────┐  ┌──────────────┐                │
+│  │ EC2 Instance │  │ EC2 Instance │                │
+│  │ 10.1.1.10    │  │ 10.1.1.11    │                │
+│  │ Member 3     │  │ Member 4     │                │
+│  └──────────────┘  └──────────────┘                │
+└─────────────────────────────────────────────────────┘
+```
+
+**This is ONE cluster across two networks.**
+
+**Configuration:**
+
+```yaml
+# All members use the same config
+hazelcast:
+  cluster-name: global-cluster
+  network:
+    port: 5701
+    join:
+      multicast:
+        enabled: false
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 10.0.1.10   # us-east-1 Member 1
+          - 10.0.1.11   # us-east-1 Member 2
+          - 10.1.1.10   # eu-west-1 Member 3
+          - 10.1.1.11   # eu-west-1 Member 4
+
+    # Optional: Specify which network interface to bind to
+    interfaces:
+      enabled: true
+      interfaces:
+        - 10.0.*.*    # For us-east-1 members
+        - 10.1.*.*    # For eu-west-1 members
+```
+
+**Network requirements:**
+- ✅ VPC peering or VPN tunnel between networks
+- ✅ Route tables allow traffic between 10.0.0.0/16 ↔ 10.1.0.0/16
+- ✅ Security groups allow TCP 5701 from both VPCs
+- ⚠️ Higher latency (50-150ms typical for cross-region)
+
+**Important consideration:**
+
+**Single cluster across regions = Higher latency for every operation**
+
+```
+Example: User in US writes data
+
+Client (US) → Member 1 (US): "Put key-123"
+  → Member 1 calculates: Partition owned by Member 3 (EU)
+  → Member 1 → Member 3 (EU): Forward operation [50ms latency]
+  → Member 3 stores data
+  → Member 3 → Member 4 (EU): Replicate backup [10ms latency]
+  → Member 3 → Member 1 (US): "Success" [50ms latency]
+  → Member 1 → Client: "Success"
+
+Total time: ~110ms (vs 5ms same-region)
+```
+
+**When to use single cluster across networks:**
+- ✅ Active-active architecture needed
+- ✅ Low latency between networks (< 50ms)
+- ✅ Need consistent view of data across regions
+- ❌ DON'T use for high-latency networks (> 100ms)
+
+**Scenario 3: Different Data Centers (WAN Replication)**
+
+**This is the CORRECT approach for geographically distributed deployments.**
+
+Instead of ONE cluster, you create **SEPARATE clusters** in each data center and use **WAN Replication** to sync between them.
+
+```
+Multi-Data Center Architecture (Recommended)
+
+┌─────────────────────────────────────────┐
+│      US East Data Center                │
+│      Cluster: "us-cluster"              │
+│                                         │
+│  ┌────────┐  ┌────────┐  ┌────────┐    │
+│  │Member 1│  │Member 2│  │Member 3│    │
+│  └────────┘  └────────┘  └────────┘    │
+│       ↕           ↕           ↕         │
+│  All partitions replicated locally     │
+└──────────────┬──────────────────────────┘
+               │
+               │ WAN Replication (async)
+               │ Replicates changes between clusters
+               │
+┌──────────────▼──────────────────────────┐
+│      EU West Data Center                │
+│      Cluster: "eu-cluster"              │
+│                                         │
+│  ┌────────┐  ┌────────┐  ┌────────┐    │
+│  │Member 4│  │Member 5│  │Member 6│    │
+│  └────────┘  └────────┘  └────────┘    │
+│       ↕           ↕           ↕         │
+│  All partitions replicated locally     │
+└─────────────────────────────────────────┘
+
+               │
+               │ WAN Replication (async)
+               │
+┌──────────────▼──────────────────────────┐
+│      Asia Pacific Data Center           │
+│      Cluster: "asia-cluster"            │
+│                                         │
+│  ┌────────┐  ┌────────┐  ┌────────┐    │
+│  │Member 7│  │Member 8│  │Member 9│    │
+│  └────────┘  └────────┘  └────────┘    │
+└─────────────────────────────────────────┘
+```
+
+**Key difference:**
+- **Single cluster**: All members know about each other, synchronous replication
+- **WAN replication**: Separate clusters, asynchronous replication between clusters
+
+**WAN Replication Configuration:**
+
+```yaml
+# US Cluster Configuration
+hazelcast:
+  cluster-name: us-cluster
+
+  network:
+    port: 5701
+    join:
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 10.0.1.10  # US Member 1
+          - 10.0.1.11  # US Member 2
+          - 10.0.1.12  # US Member 3
+
+  # WAN Replication to EU cluster
+  wan-replication:
+    us-to-eu:
+      batch-publisher:
+        eu-cluster:
+          cluster-name: eu-cluster
+          target-endpoints:
+            - 10.1.1.10:5701  # EU Member 1
+            - 10.1.1.11:5701  # EU Member 2
+          batch-size: 500
+          batch-max-delay-millis: 1000
+          response-timeout-millis: 60000
+
+  # Apply WAN replication to specific maps
+  map:
+    users:
+      wan-replication-ref:
+        us-to-eu:
+          merge-policy-class-name: com.hazelcast.spi.merge.PassThroughMergePolicy
+          republishing-enabled: true
+```
+
+```yaml
+# EU Cluster Configuration
+hazelcast:
+  cluster-name: eu-cluster
+
+  network:
+    port: 5701
+    join:
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 10.1.1.10  # EU Member 1
+          - 10.1.1.11  # EU Member 2
+          - 10.1.1.12  # EU Member 3
+
+  # WAN Replication to US cluster (bidirectional)
+  wan-replication:
+    eu-to-us:
+      batch-publisher:
+        us-cluster:
+          cluster-name: us-cluster
+          target-endpoints:
+            - 10.0.1.10:5701  # US Member 1
+            - 10.0.1.11:5701  # US Member 2
+```
+
+**How WAN Replication works:**
+
+```
+User writes to US cluster:
+
+1. Client (US) → US Member 1: map.put("user-123", data)
+2. US Member 1: Stores in partition, replicates to US backup (FAST, local)
+3. US Member 1 → Client: "Success" (5ms response time)
+4. Background: US Member 1 → EU Cluster: Replicate change (async, batched)
+5. EU Cluster receives update ~1-5 seconds later
+6. EU Cluster stores "user-123" data
+
+User reads from EU cluster:
+- Gets local copy (fast, no cross-region call)
+- May be slightly stale (eventual consistency)
+```
+
+**Benefits of WAN Replication:**
+
+| Aspect | Single Cluster | WAN Replication |
+|---|---|---|
+| **Read latency** | High (may cross regions) | Low (always local) |
+| **Write latency** | High (synchronous cross-region) | Low (async replication) |
+| **Consistency** | Strong (immediate) | Eventual (1-5s delay) |
+| **Datacenter failure** | Cluster may lose quorum | Other clusters keep running |
+| **Network partition** | Split-brain risk | Each cluster independent |
+| **Use case** | Same region, low latency | Global distribution |
+
+**Firewall & Network Configuration Checklist**
+
+**For single cluster (same network or VPN):**
+
+```bash
+# Each member needs these ports open:
+5701/tcp  # Main Hazelcast port (or 5701-5710 if auto-increment enabled)
+
+# Firewall rules (example using iptables)
+# Allow incoming from other members
+iptables -A INPUT -p tcp --dport 5701 -s 10.0.1.0/24 -j ACCEPT
+iptables -A INPUT -p tcp --dport 5701 -s 10.1.1.0/24 -j ACCEPT
+
+# AWS Security Group (example)
+# Inbound rules:
+# Type: Custom TCP
+# Port: 5701
+# Source: sg-12345678 (security group of other members)
+```
+
+**For WAN replication:**
+
+```bash
+# Each cluster needs:
+5701/tcp  # Internal cluster communication (within cluster)
+5701/tcp  # WAN replication endpoint (exposed to other clusters)
+
+# Example: US cluster needs to allow EU cluster IPs
+iptables -A INPUT -p tcp --dport 5701 -s 10.1.1.0/24 -j ACCEPT
+
+# EU cluster needs to allow US cluster IPs
+iptables -A INPUT -p tcp --dport 5701 -s 10.0.1.0/24 -j ACCEPT
+```
+
+**Real-World Architecture Examples**
+
+**Example 1: E-commerce (3 AWS regions)**
+
+```
+Strategy: WAN Replication (3 separate clusters)
+
+US-EAST-1 Cluster (primary for US customers)
+  ├─ 5 EC2 instances (m5.2xlarge)
+  ├─ Handles US traffic (low latency)
+  └─ Replicates to EU and APAC
+
+EU-WEST-1 Cluster (primary for EU customers)
+  ├─ 5 EC2 instances (m5.2xlarge)
+  ├─ Handles EU traffic (low latency)
+  └─ Replicates to US and APAC
+
+AP-SOUTHEAST-1 Cluster (primary for Asia customers)
+  ├─ 5 EC2 instances (m5.2xlarge)
+  ├─ Handles Asia traffic (low latency)
+  └─ Replicates to US and EU
+
+Each cluster:
+- Fully independent (survives datacenter outage)
+- Local read/write (fast)
+- Eventual consistency across regions (acceptable for product catalog)
+```
+
+**Example 2: Financial Services (Active-Active in same region)**
+
+```
+Strategy: Single Cluster (2 availability zones in same region)
+
+AWS us-east-1a
+  ├─ 3 EC2 instances
+  └─ 10.0.1.0/24
+
+AWS us-east-1b (different AZ, same region)
+  ├─ 3 EC2 instances
+  └─ 10.0.2.0/24
+
+VPC allows communication between subnets (< 5ms latency)
+
+Configuration:
+hazelcast:
+  cluster-name: trading-cluster
+  network:
+    join:
+      tcp-ip:
+        enabled: true
+        member-list:
+          - 10.0.1.10
+          - 10.0.1.11
+          - 10.0.1.12
+          - 10.0.2.10
+          - 10.0.2.11
+          - 10.0.2.12
+
+Benefit:
+- Single cluster (strong consistency)
+- Survives AZ failure
+- Low latency (same region)
+```
+
+**Decision Matrix: When to Use What?**
+
+| Scenario | Solution | Why |
+|---|---|---|
+| **Same office/datacenter** | Single cluster, multicast or TCP/IP | Simple, low latency |
+| **Multiple availability zones (same region)** | Single cluster, TCP/IP | Low latency (< 10ms), strong consistency |
+| **Multiple regions (< 50ms latency)** | Single cluster, TCP/IP | Acceptable latency, strong consistency needed |
+| **Multiple regions (> 50ms latency)** | WAN replication | High latency → use separate clusters |
+| **Global deployment (US, EU, Asia)** | WAN replication | Each region independent, eventual consistency OK |
+| **Cross-cloud (AWS + Azure)** | WAN replication | Different networks, use WAN over public internet/VPN |
+| **Development (same machine)** | Single cluster, multicast | Simplest setup |
+
+**Troubleshooting Network Issues**
+
+```bash
+# Test if members can reach each other
+# From Member 1, test connection to Member 2:
+telnet 10.0.1.11 5701
+# Should connect successfully
+
+# Check if port is listening
+netstat -an | grep 5701
+# Should show LISTEN on 5701
+
+# Check Hazelcast logs for connection issues
+# Look for:
+# - "Connection refused" → Firewall blocking or member not running
+# - "Timeout" → Network latency too high
+# - "Different cluster name" → Configuration mismatch
+```
+
 ### Client
 
 A **client** is a lightweight process that:
